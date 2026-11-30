@@ -12,16 +12,7 @@ if not LocalPlayer then return end
 
 local RANGE, AIM_OFFSET, PITCH_OFFSET = 600, -0.3, math.atan(1 / 3)
 local HATCHET_RANGE, HATCHET_DUR, HATCHET_STEP = 28, 1.0, "__JD_HatchetAim"
-
-local HATCHET_IDS = { ["111918351126361"] = true }
-local HATCHET_KW = { "axe", "hatchet", "swing", "slash", "cleave", "strike", "melee", "m1", "attack", "ability1", "skill1" }
-local IGNORED_KW = { "idle", "walk", "run", "jump", "fall", "climb", "swim", "sit", "stun", "hurt", "death", "emote", "crystal", "pitch", "charge", "throw" }
-local ACTION_PRIO = {
-	[Enum.AnimationPriority.Action] = true,
-	[Enum.AnimationPriority.Action2] = true,
-	[Enum.AnimationPriority.Action3] = true,
-	[Enum.AnimationPriority.Action4] = true,
-}
+local DEFAULT_AXE_ID, DEFAULT_CHARGE_ID = "111918351126361", "106527725058030"
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -31,23 +22,21 @@ local motion = setmetatable({}, { __mode = "k" })
 local connections = {}
 local cachedPing, lastPingAt = 0.05, 0
 local remote, origInvoke, actorsMod
-local crystalCfg = { minSpeed = 90, maxSpeed = 250, minCharge = 0.15, maxCharge = 1.5, gravity = 40 }
-local chargeStartAt, hatchetUntil, hatchetBound, savedAutoRotate, unloaded = nil, 0, false, nil, false
-
-local function hasWord(str, list)
-	for _, w in ipairs(list) do
-		if str:find(w, 1, true) then return true end
-	end
-	return false
-end
+local crystalCfg = { minSpeed = 35, maxSpeed = 250, minCharge = 0.25, maxCharge = 2, channelTime = 0.2, gravity = 40 }
+local chargeStartAt, lastChargeRatio, lastChargeAt = nil, nil, 0
+local wasEquipped = false
+local hatchetUntil, hatchetBound, autoRotateLocked, unloaded = 0, false, false, false
 
 local function isJaneDoe(char)
 	if not char then return false end
-	local a = tostring(char:GetAttribute("CharacterName") or "")
-	local p = tostring(LocalPlayer:GetAttribute("CharacterName") or LocalPlayer:GetAttribute("Survivor") or "")
-	return char.Name:lower():find("janedoe", 1, true) ~= nil
-		or a:lower():find("janedoe", 1, true) ~= nil
-		or p:lower():find("janedoe", 1, true) ~= nil
+	local function matches(v)
+		return tostring(v or ""):lower():gsub("%s+", ""):find("janedoe", 1, true) ~= nil
+	end
+	return matches(char.Name)
+		or matches(char:GetAttribute("CharacterName"))
+		or matches(char:GetAttribute("ActorDisplayName"))
+		or matches(LocalPlayer:GetAttribute("CharacterName"))
+		or matches(LocalPlayer:GetAttribute("Survivor"))
 end
 
 local function localContext()
@@ -73,12 +62,15 @@ local function readCrystalConfig(cfg)
 	local minS = cfg.MinSpeed or cfg.MinThrowSpeed or cfg.MinProjectileSpeed or cfg.MinVelocity
 	local maxS = cfg.MaxSpeed or cfg.MaxThrowSpeed or cfg.MaxProjectileSpeed or cfg.MaxVelocity or cfg.Speed
 	local minC = cfg.MinChargeTime
-	local maxC = cfg.MaxChargeTime or cfg.ChannelTime
+	local maxC = cfg.MaxChargeTime
+	local chT = cfg.ChannelTime
+	local grav = cfg.ProjectileArc or cfg.Gravity
 	if type(minS) == "number" and minS > 0 then crystalCfg.minSpeed = minS end
 	if type(maxS) == "number" and maxS > 0 then crystalCfg.maxSpeed = maxS end
 	if type(minC) == "number" and minC >= 0 then crystalCfg.minCharge = minC end
 	if type(maxC) == "number" and maxC > 0 then crystalCfg.maxCharge = maxC end
-	if type(cfg.Gravity) == "number" and cfg.Gravity > 0 then crystalCfg.gravity = cfg.Gravity end
+	if type(chT) == "number" and chT >= 0 then crystalCfg.channelTime = chT end
+	if type(grav) == "number" and grav > 0 then crystalCfg.gravity = grav end
 end
 
 local function getLocalActor()
@@ -100,28 +92,59 @@ local function getLocalActor()
 	end
 end
 
+local function getAnimIdFromActor(act, key, fallback)
+	local anims = act and type(act.Config) == "table" and act.Config.Animations
+	local raw = anims and anims[key]
+	local id = raw and tostring(raw):match("%d+")
+	return id or fallback
+end
+
+local function readChargeUIRatio()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local temp = pg and pg:FindFirstChild("TemporaryUI")
+	local disp = temp and temp:FindFirstChild("ChargeDisplay")
+	local pct = disp and disp:FindFirstChild("Bar") and disp.Bar:FindFirstChild("Percent")
+	if pct and pct:IsA("TextLabel") then
+		local num = tonumber(tostring(pct.Text):match("%d+"))
+		if num then return math.clamp(num / 100, 0, 1) end
+	end
+	return nil
+end
+
+local function updateChargeState(act)
+	if act and type(act.Config) == "table" then readCrystalConfig(act.Config.Crystal) end
+	local st = act and type(act.State) == "table" and act.State
+	local uiRatio = readChargeUIRatio()
+	local equipped = (st and st.IsCrystalEquipped == true) or uiRatio ~= nil
+	local now = os.clock()
+
+	if equipped then
+		if not wasEquipped then
+			wasEquipped = true
+			chargeStartAt = chargeStartAt or now
+		end
+		local minRatio = math.clamp(crystalCfg.minCharge / math.max(crystalCfg.maxCharge, 0.05), 0, 1)
+		local ratio = uiRatio
+		if not ratio then
+			local elapsed = math.max(0, now - (chargeStartAt or now) - crystalCfg.channelTime)
+			ratio = math.clamp(elapsed / math.max(crystalCfg.maxCharge, 0.05), minRatio, 1)
+		else
+			ratio = math.clamp(ratio, minRatio, 1)
+		end
+		lastChargeRatio = ratio
+		lastChargeAt = now
+	elseif wasEquipped then
+		wasEquipped = false
+		chargeStartAt = nil
+	end
+end
+
 local function getCurrentThrowSpeed()
 	local act = getLocalActor()
-	local ratio
-	if act then
-		if type(act.Config) == "table" then readCrystalConfig(act.Config.Crystal) end
-		local st = type(act.State) == "table" and act.State
-		if st then
-			if type(st.CrystalFullChargeTime) == "number" then
-				local dur = math.max(crystalCfg.maxCharge - crystalCfg.minCharge, 0.05)
-				ratio = math.clamp(1 - ((st.CrystalFullChargeTime - os.clock()) / dur), 0, 1)
-			elseif type(st.CrystalChargeProgress) == "number" then
-				ratio = math.clamp(st.CrystalChargeProgress, 0, 1)
-			end
-		end
-	end
-	if not ratio then
-		if chargeStartAt then
-			local span = math.max(crystalCfg.maxCharge - crystalCfg.minCharge, 0.05)
-			ratio = math.clamp((os.clock() - chargeStartAt - crystalCfg.minCharge) / span, 0, 1)
-		else
-			ratio = 1
-		end
+	updateChargeState(act)
+	local ratio = lastChargeRatio
+	if not ratio or (os.clock() - lastChargeAt > 3.0) then
+		ratio = math.clamp(crystalCfg.minCharge / math.max(crystalCfg.maxCharge, 0.05), 0, 1)
 	end
 	return crystalCfg.minSpeed + (crystalCfg.maxSpeed - crystalCfg.minSpeed) * ratio
 end
@@ -251,12 +274,18 @@ local function answer(request)
 	local hum = char:FindFirstChildOfClass("Humanoid")
 	local spawn = myRoot.Position + Vector3.new(0, ((hum and hum.HipHeight or 1.35) + myRoot.Size.Y * 0.5) * 0.5, 0)
 	local aimPos, angle = solveBallistics(target, spawn, getCurrentThrowSpeed())
-	if request == "GetMousePosition" then return aimPos end
+	local delta = aimPos - spawn
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+
+	if request == "GetMousePosition" then
+		if flat.Magnitude < 0.01 then return aimPos end
+		local dir = flat.Unit * math.cos(angle) + Vector3.new(0, math.sin(angle), 0)
+		return spawn + dir * 500
+	end
 
 	local cam = Workspace.CurrentCamera
 	if not cam then return nil end
-	local camPos, delta = cam.CFrame.Position, aimPos - spawn
-	local flat = Vector3.new(delta.X, 0, delta.Z)
+	local camPos = cam.CFrame.Position
 	if flat.Magnitude < 0.01 then
 		return CFrame.new(camPos, camPos + Vector3.new(0, delta.Y >= 0 and 1 or -1, 0))
 	end
@@ -272,11 +301,11 @@ local function invokeHandler(request, ...)
 end
 
 local function restoreAutoRotate()
-	if savedAutoRotate == nil then return end
+	if not autoRotateLocked then return end
+	autoRotateLocked = false
 	local char = LocalPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hum then hum.AutoRotate = savedAutoRotate end
-	savedAutoRotate = nil
+	if hum then hum.AutoRotate = true end
 end
 
 local function stopHatchet()
@@ -303,56 +332,82 @@ local function stepHatchet()
 
 	local aimPos = predictPos(bestRoot, math.clamp(bestDist / 45 + getPing() * 0.5, 0.04, 0.25), false)
 	if Vector3.new(aimPos.X - myRoot.Position.X, 0, aimPos.Z - myRoot.Position.Z).Magnitude > 0.05 then
-		if savedAutoRotate == nil then
-			savedAutoRotate, hum.AutoRotate = hum.AutoRotate, false
-		end
+		autoRotateLocked = true
+		hum.AutoRotate = false
 		pcall(function() myRoot.AssemblyAngularVelocity = Vector3.zero end)
 		myRoot.CFrame = CFrame.lookAt(myRoot.Position, Vector3.new(aimPos.X, myRoot.Position.Y, aimPos.Z))
 	end
+end
+
+local function startHatchet(track)
+	hatchetUntil = os.clock() + HATCHET_DUR
+	if not hatchetBound then
+		hatchetBound = true
+		pcall(function() RunService:UnbindFromRenderStep(HATCHET_STEP) end)
+		RunService:BindToRenderStep(HATCHET_STEP, Enum.RenderPriority.Character.Value + 1, stepHatchet)
+	end
+	if track then
+		local c
+		c = track.Stopped:Connect(function()
+			if c then c:Disconnect() end
+			if hatchetBound then stopHatchet() end
+		end)
+	end
+	stepHatchet()
 end
 
 local function bindChar(char)
 	if not char then return end
 	local hum = char:WaitForChild("Humanoid", 5)
 	local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5))
-	if not anim then return end
 
+	local speedMults = char:FindFirstChild("SpeedMultipliers") or char:WaitForChild("SpeedMultipliers", 5)
+	if speedMults then
+		table.insert(connections, speedMults.ChildAdded:Connect(function(child)
+			if unloaded or not isJaneDoe(char) then return end
+			if child.Name == "jdaw" then
+				startHatchet(nil)
+			elseif child.Name == "JDEndlagAxe" then
+				stopHatchet()
+			end
+		end))
+	end
+
+	if not anim then return end
 	table.insert(connections, anim.AnimationPlayed:Connect(function(track)
 		if unloaded or not isJaneDoe(char) then return end
 		local a = track and track.Animation
 		local id = a and tostring(a.AnimationId):match("%d+")
 		local name = ((a and a.Name) or (track and track.Name) or ""):lower()
+		local act = getLocalActor()
+		local axeId = getAnimIdFromActor(act, "Axe", DEFAULT_AXE_ID)
+		local chargeId = getAnimIdFromActor(act, "CrystalThrowCharge", DEFAULT_CHARGE_ID)
 
-		if name:find("crystal", 1, true) or name:find("pitch", 1, true) or name:find("charge", 1, true) then
+		if id == chargeId or name:find("crystal", 1, true) or name:find("pitch", 1, true) then
 			chargeStartAt = os.clock()
-			local c
-			c = track.Stopped:Connect(function()
-				if c then c:Disconnect() end
-				chargeStartAt = nil
-			end)
 			return
 		end
 
-		if (id and HATCHET_IDS[id]) or hasWord(name, HATCHET_KW) or (track and ACTION_PRIO[track.Priority] and not hasWord(name, IGNORED_KW)) then
-			hatchetUntil = os.clock() + HATCHET_DUR
-			if not hatchetBound then
-				hatchetBound = true
-				pcall(function() RunService:UnbindFromRenderStep(HATCHET_STEP) end)
-				RunService:BindToRenderStep(HATCHET_STEP, Enum.RenderPriority.Character.Value + 1, stepHatchet)
-			end
-			stepHatchet()
+		if id == axeId or id == DEFAULT_AXE_ID or name:find("axe", 1, true) or name:find("hatchet", 1, true) then
+			startHatchet(track)
 		end
 	end))
 end
 
 table.insert(connections, RunService.Heartbeat:Connect(function()
 	local myRoot, char = localContext()
-	if myRoot then eachKiller(char, sampleTarget) end
+	if not myRoot then
+		if hatchetBound or autoRotateLocked then stopHatchet() end
+		return
+	end
+	if not hatchetBound and autoRotateLocked then restoreAutoRotate() end
+	updateChargeState(getLocalActor())
+	eachKiller(char, sampleTarget)
 end))
 
 table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(char)
 	stopHatchet()
-	chargeStartAt = nil
+	chargeStartAt, lastChargeRatio, wasEquipped = nil, nil, false
 	task.delay(0.5, function()
 		if not unloaded then bindChar(char) end
 	end)
@@ -384,7 +439,7 @@ if LocalPlayer.Character then task.spawn(bindChar, LocalPlayer.Character) end
 env.__JD_UNLOAD = function()
 	if unloaded then return end
 	unloaded = true
-	chargeStartAt = nil
+	chargeStartAt, lastChargeRatio, wasEquipped = nil, nil, false
 	stopHatchet()
 	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
 	table.clear(connections)
