@@ -10,9 +10,21 @@ local Stats = game:GetService("Stats")
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then return end
 
-local RANGE, AIM_OFFSET, PITCH_OFFSET = 600, -0.3, math.atan(1 / 3)
-local HATCHET_RANGE, HATCHET_DUR, HATCHET_STEP = 28, 1.0, "__JD_HatchetAim"
-local DEFAULT_AXE_ID, DEFAULT_CHARGE_ID = "111918351126361", "106527725058030"
+local clock = os.clock
+local clamp, min, max, abs, sqrt, atan2, cos = math.clamp, math.min, math.max, math.abs, math.sqrt, math.atan2, math.cos
+local V3, V2, CF = Vector3.new, Vector2.new, CFrame.new
+local lookAt, Angles = CFrame.lookAt, CFrame.Angles
+local ZERO = Vector3.zero
+
+local GATE_NAME = "JaneDoe"
+local RANGE = 600
+local AIM_OFFSET = -0.3
+local SPEED, GRAVITY, PITCH_OFFSET = 250, 40, math.atan(1 / 3)
+local SPEED_SQ = SPEED * SPEED
+local SPEED_4 = SPEED_SQ * SPEED_SQ
+local CHARGE_TIME, MAX_HOLD = 0.01, 1e9
+local HATCHET_RANGE, HATCHET_DUR = 28, 1.0
+local HATCHET_STEP = "__JD_HatchetAim"
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -21,22 +33,18 @@ rayParams.IgnoreWater = true
 local motion = setmetatable({}, { __mode = "k" })
 local connections = {}
 local cachedPing, lastPingAt = 0.05, 0
-local remote, origInvoke, actorsMod
-local crystalCfg = { minSpeed = 35, maxSpeed = 250, minCharge = 0.25, maxCharge = 2, channelTime = 0.2, gravity = 40 }
-local chargeStartAt, lastChargeRatio, lastChargeAt = nil, nil, 0
-local wasEquipped = false
-local hatchetUntil, hatchetBound, autoRotateLocked, unloaded = 0, false, false, false
+local remote, origInvoke
+local crystalAbility, crystalOrig, actorsMod
+local hatchetAbility, hatchetOrig
+local hatchetAnimIds = { ["111918351126361"] = true }
+local hatchetUntil, hatchetBound, savedAutoRotate = 0, false, nil
+local unloaded = false
+
+local hookFn = (typeof(hookfunction) == "function" and hookfunction)
+	or (typeof(replaceclosure) == "function" and replaceclosure)
 
 local function isJaneDoe(char)
-	if not char then return false end
-	local function matches(v)
-		return tostring(v or ""):lower():gsub("%s+", ""):find("janedoe", 1, true) ~= nil
-	end
-	return matches(char.Name)
-		or matches(char:GetAttribute("CharacterName"))
-		or matches(char:GetAttribute("ActorDisplayName"))
-		or matches(LocalPlayer:GetAttribute("CharacterName"))
-		or matches(LocalPlayer:GetAttribute("Survivor"))
+	return char ~= nil and (char.Name == GATE_NAME or char:GetAttribute("CharacterName") == GATE_NAME)
 end
 
 local function localContext()
@@ -45,108 +53,24 @@ local function localContext()
 	return char:FindFirstChild("HumanoidRootPart"), char
 end
 
+local function getSpawn(root)
+	local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
+	local hip = hum and hum.HipHeight or 1.35
+	return root.Position + V3(0, (hip + root.Size.Y * 0.5) * 0.5, 0)
+end
+
 local function getPing()
-	local now = os.clock()
+	local now = clock()
 	if now - lastPingAt >= 0.25 then
 		lastPingAt = now
-		local ok, ms = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+		local ok, ms = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
 		if ok and type(ms) == "number" and ms == ms then
-			cachedPing = math.clamp((ms / 1000) * 0.55, 0.02, 0.35)
+			cachedPing = clamp((ms * 0.001) * 0.55, 0.02, 0.35)
 		end
 	end
 	return cachedPing
-end
-
-local function readCrystalConfig(cfg)
-	if type(cfg) ~= "table" then return end
-	local minS = cfg.MinSpeed or cfg.MinThrowSpeed or cfg.MinProjectileSpeed or cfg.MinVelocity
-	local maxS = cfg.MaxSpeed or cfg.MaxThrowSpeed or cfg.MaxProjectileSpeed or cfg.MaxVelocity or cfg.Speed
-	local minC = cfg.MinChargeTime
-	local maxC = cfg.MaxChargeTime
-	local chT = cfg.ChannelTime
-	local grav = cfg.ProjectileArc or cfg.Gravity
-	if type(minS) == "number" and minS > 0 then crystalCfg.minSpeed = minS end
-	if type(maxS) == "number" and maxS > 0 then crystalCfg.maxSpeed = maxS end
-	if type(minC) == "number" and minC >= 0 then crystalCfg.minCharge = minC end
-	if type(maxC) == "number" and maxC > 0 then crystalCfg.maxCharge = maxC end
-	if type(chT) == "number" and chT >= 0 then crystalCfg.channelTime = chT end
-	if type(grav) == "number" and grav > 0 then crystalCfg.gravity = grav end
-end
-
-local function getLocalActor()
-	if not actorsMod then
-		local m = ReplicatedStorage:FindFirstChild("Modules")
-		local a = m and m:FindFirstChild("Gameplay") and m.Gameplay:FindFirstChild("Actors")
-		if a and a:IsA("ModuleScript") then
-			local ok, mod = pcall(require, a)
-			if ok and type(mod) == "table" then actorsMod = mod end
-		end
-	end
-	local list = actorsMod and actorsMod.CurrentActors
-	if type(list) ~= "table" then return nil end
-	local char = LocalPlayer.Character
-	for _, act in pairs(list) do
-		if type(act) == "table" and (act.Player == LocalPlayer or (char and act.Rig == char)) then
-			return act
-		end
-	end
-end
-
-local function getAnimIdFromActor(act, key, fallback)
-	local anims = act and type(act.Config) == "table" and act.Config.Animations
-	local raw = anims and anims[key]
-	local id = raw and tostring(raw):match("%d+")
-	return id or fallback
-end
-
-local function readChargeUIRatio()
-	local pg = LocalPlayer:FindFirstChild("PlayerGui")
-	local temp = pg and pg:FindFirstChild("TemporaryUI")
-	local disp = temp and temp:FindFirstChild("ChargeDisplay")
-	local pct = disp and disp:FindFirstChild("Bar") and disp.Bar:FindFirstChild("Percent")
-	if pct and pct:IsA("TextLabel") then
-		local num = tonumber(tostring(pct.Text):match("%d+"))
-		if num then return math.clamp(num / 100, 0, 1) end
-	end
-	return nil
-end
-
-local function updateChargeState(act)
-	if act and type(act.Config) == "table" then readCrystalConfig(act.Config.Crystal) end
-	local st = act and type(act.State) == "table" and act.State
-	local uiRatio = readChargeUIRatio()
-	local equipped = (st and st.IsCrystalEquipped == true) or uiRatio ~= nil
-	local now = os.clock()
-
-	if equipped then
-		if not wasEquipped then
-			wasEquipped = true
-			chargeStartAt = chargeStartAt or now
-		end
-		local minRatio = math.clamp(crystalCfg.minCharge / math.max(crystalCfg.maxCharge, 0.05), 0, 1)
-		local ratio = uiRatio
-		if not ratio then
-			local elapsed = math.max(0, now - (chargeStartAt or now) - crystalCfg.channelTime)
-			ratio = math.clamp(elapsed / math.max(crystalCfg.maxCharge, 0.05), minRatio, 1)
-		else
-			ratio = math.clamp(ratio, minRatio, 1)
-		end
-		lastChargeRatio = ratio
-		lastChargeAt = now
-	elseif wasEquipped then
-		wasEquipped = false
-		chargeStartAt = nil
-	end
-end
-
-local function getCurrentThrowSpeed()
-	local act = getLocalActor()
-	updateChargeState(act)
-	local ratio = lastChargeRatio
-	if not ratio or (os.clock() - lastChargeAt > 3.0) then
-		ratio = math.clamp(crystalCfg.minCharge / math.max(crystalCfg.maxCharge, 0.05), 0, 1)
-	end
-	return crystalCfg.minSpeed + (crystalCfg.maxSpeed - crystalCfg.minSpeed) * ratio
 end
 
 local function eachKiller(char, visit)
@@ -157,111 +81,136 @@ local function eachKiller(char, visit)
 		if model ~= char and model:IsA("Model") then
 			local root = model:FindFirstChild("HumanoidRootPart")
 			local hum = model:FindFirstChildOfClass("Humanoid")
-			if root and hum and hum.Health > 0 then visit(root, hum, model) end
+			if root and hum and hum.Health > 0 then
+				visit(root, hum, model)
+			end
 		end
 	end
 end
 
 local function sampleTarget(root, hum)
-	local pos, now = root.Position, os.clock()
+	local pos = root.Position
+	local now = clock()
 	local state = hum:GetState()
 	local airborne = state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping
 	local asmVel = root.AssemblyLinearVelocity
 	local d = motion[root]
+
 	if not d then
-		motion[root] = { pos = pos, time = now, vel = asmVel, lastVel = asmVel, accel = Vector3.zero, conf = 1, airborne = airborne }
+		motion[root] = { pos = pos, time = now, vel = asmVel, lastVel = asmVel, accel = ZERO, conf = 1.0, airborne = airborne }
 		return
 	end
+
 	local dt = now - d.time
 	if dt < 0.02 then return end
 
 	local rawVel = ((pos - d.pos) / dt):Lerp(asmVel, 0.35)
-	local prevFlat, newFlat = Vector3.new(d.vel.X, 0, d.vel.Z), Vector3.new(rawVel.X, 0, rawVel.Z)
+	local prevFlat = V3(d.vel.X, 0, d.vel.Z)
+	local newFlat = V3(rawVel.X, 0, rawVel.Z)
+
 	if prevFlat.Magnitude > 2 and newFlat.Magnitude > 2 then
 		local dot = prevFlat.Unit:Dot(newFlat.Unit)
 		if dot < 0.15 then
-			d.conf = math.min(d.conf, math.clamp((dot + 1) * 0.5, 0.25, 1))
-			d.accel *= 0.25
+			d.conf = min(d.conf, clamp((dot + 1) * 0.5, 0.25, 1))
+			d.accel = d.accel * 0.25
 		else
-			d.conf = math.min(1, d.conf + dt * 4)
+			d.conf = min(1.0, d.conf + dt * 4.0)
 		end
 	else
-		d.conf = math.min(1, d.conf + dt * 4)
+		d.conf = min(1.0, d.conf + dt * 4.0)
 	end
 
 	d.vel = d.vel:Lerp(rawVel, 0.35)
+
 	local rawAccel = (d.vel - d.lastVel) / dt
 	if rawAccel.Magnitude > 120 then rawAccel = rawAccel.Unit * 120 end
 	local w = airborne and 0.2 or 0.15
-	d.accel = d.accel:Lerp(Vector3.new(rawAccel.X * w, 0, rawAccel.Z * w), 0.28)
+	d.accel = d.accel:Lerp(V3(rawAccel.X * w, 0, rawAccel.Z * w), 0.28)
+
 	d.lastVel, d.pos, d.time, d.airborne = d.vel, pos, now, airborne
 end
 
 local function predictPos(root, leadTime, useOffset)
-	local t = math.clamp(leadTime, 0, 1.8)
+	local t = clamp(leadTime, 0, 1.6)
 	local d = motion[root]
-	local base = root.Position + Vector3.new(0, useOffset and AIM_OFFSET or 0, 0)
+	local base = useOffset and (root.Position + V3(0, AIM_OFFSET, 0)) or root.Position
 	local vel = d and d.vel or root.AssemblyLinearVelocity
-	local accel = d and d.accel or Vector3.zero
-	local conf = d and d.conf or 1
+	local accel = d and d.accel or ZERO
+	local conf = d and d.conf or 1.0
 	local airborne = d and d.airborne or false
 
 	local et = t * conf
-	local pred = base + Vector3.new(
-		vel.X * et + 0.5 * accel.X * et * et,
-		airborne and (vel.Y * t - 0.5 * Workspace.Gravity * t * t) or (vel.Y * et),
-		vel.Z * et + 0.5 * accel.Z * et * et
-	)
+	local halfEtSq = 0.5 * et * et
+	local hx = vel.X * et + accel.X * halfEtSq
+	local hz = vel.Z * et + accel.Z * halfEtSq
+	local vy = airborne and (vel.Y * t - 0.5 * Workspace.Gravity * t * t) or (vel.Y * et)
+	local pred = base + V3(hx, vy, hz)
 
-	rayParams.FilterDescendantsInstances = { LocalPlayer.Character, root.Parent }
 	local moveVec = pred - base
-	if moveVec.Magnitude > 1 then
+	if moveVec.Magnitude > 1.0 then
+		rayParams.FilterDescendantsInstances = { LocalPlayer.Character, root.Parent }
 		local hit = Workspace:Raycast(base, moveVec, rayParams)
 		if hit then pred = hit.Position - moveVec.Unit * 1.2 end
 	end
+
 	if pred.Y < base.Y - 3 then
-		local floor = Workspace:Raycast(base, Vector3.new(0, -60, 0), rayParams)
-		if floor then pred = Vector3.new(pred.X, math.max(pred.Y, floor.Position.Y + 2.2), pred.Z) end
+		rayParams.FilterDescendantsInstances = { LocalPlayer.Character, root.Parent }
+		local floor = Workspace:Raycast(base, V3(0, -60, 0), rayParams)
+		if floor then pred = V3(pred.X, max(pred.Y, floor.Position.Y + 2.2), pred.Z) end
 	end
+
 	return pred
 end
 
-local function solveBallistics(targetRoot, spawn, speed)
-	local grav, speedSq, ping = crystalCfg.gravity, speed * speed, getPing()
-	local t = (targetRoot.Position - spawn).Magnitude / math.max(speed, 1)
+local function solveBallistics(targetRoot, spawn)
+	local ping = getPing()
+	local t = (targetRoot.Position - spawn).Magnitude / SPEED
 	local aimPos, angle = targetRoot.Position, 0
 
 	for _ = 1, 6 do
 		aimPos = predictPos(targetRoot, t + ping, true)
 		local delta = aimPos - spawn
-		local dx = Vector3.new(delta.X, 0, delta.Z).Magnitude
-		local disc = speedSq * speedSq - grav * (grav * dx * dx + 2 * delta.Y * speedSq)
-		angle = (disc >= 0 and dx > 0.01)
-			and math.atan2(speedSq - math.sqrt(disc), grav * dx)
-			or math.clamp(math.atan2(delta.Y, math.max(dx, 0.01)) + math.rad(35), math.rad(15), math.rad(45))
+		local dx = sqrt(delta.X * delta.X + delta.Z * delta.Z)
+		local dy = delta.Y
+		local disc = SPEED_4 - GRAVITY * (GRAVITY * dx * dx + 2 * dy * SPEED_SQ)
 
-		local newT = dx / (speed * math.max(math.cos(angle), 0.15))
-		if math.abs(newT - t) < 0.008 then break end
+		if disc >= 0 and dx > 0.01 then
+			angle = atan2(SPEED_SQ - sqrt(disc), GRAVITY * dx)
+		else
+			angle = atan2(dy, max(dx, 0.01))
+		end
+
+		local newT = dx / (SPEED * max(cos(angle), 0.15))
+		if abs(newT - t) < 0.008 then break end
 		t = newT
 	end
+
 	return aimPos, angle
 end
 
 local function pickTarget(char, myRoot)
 	local cam = Workspace.CurrentCamera
 	if not cam then return nil end
-	local center, best, bestScore = cam.ViewportSize * 0.5, nil, nil
+	local center = cam.ViewportSize * 0.5
+	local camPos = cam.CFrame.Position
+	local myPos = myRoot.Position
+	local best, bestScore
+
 	rayParams.FilterDescendantsInstances = { char }
 
 	eachKiller(char, function(root, _, model)
-		local dist = (root.Position - myRoot.Position).Magnitude
+		local pos = root.Position
+		local dist = (pos - myPos).Magnitude
 		if dist > RANGE then return end
-		local scr, onScreen = cam:WorldToViewportPoint(root.Position)
-		local score = (onScreen and (Vector2.new(scr.X, scr.Y) - center).Magnitude or 10000) + dist * 0.5
-		local hit = Workspace:Raycast(cam.CFrame.Position, root.Position - cam.CFrame.Position, rayParams)
-		if hit and not hit.Instance:IsDescendantOf(model) then score += 5000 end
+		local scr, onScreen = cam:WorldToViewportPoint(pos)
+		local score = (onScreen and (V2(scr.X, scr.Y) - center).Magnitude or 10000) + dist * 0.5
+
+		local hit = Workspace:Raycast(camPos, pos - camPos, rayParams)
+		if hit and not hit.Instance:IsDescendantOf(model) then score = score + 5000 end
+
 		if not bestScore or score < bestScore then best, bestScore = root, score end
 	end)
+
 	return best
 end
 
@@ -271,41 +220,37 @@ local function answer(request)
 	local target = pickTarget(char, myRoot)
 	if not target then return nil end
 
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	local spawn = myRoot.Position + Vector3.new(0, ((hum and hum.HipHeight or 1.35) + myRoot.Size.Y * 0.5) * 0.5, 0)
-	local aimPos, angle = solveBallistics(target, spawn, getCurrentThrowSpeed())
-	local delta = aimPos - spawn
-	local flat = Vector3.new(delta.X, 0, delta.Z)
-
-	if request == "GetMousePosition" then
-		if flat.Magnitude < 0.01 then return aimPos end
-		local dir = flat.Unit * math.cos(angle) + Vector3.new(0, math.sin(angle), 0)
-		return spawn + dir * 500
-	end
+	local spawn = getSpawn(myRoot)
+	local aimPos, angle = solveBallistics(target, spawn)
+	if request == "GetMousePosition" then return aimPos end
 
 	local cam = Workspace.CurrentCamera
 	if not cam then return nil end
 	local camPos = cam.CFrame.Position
+	local delta = aimPos - spawn
+	local flat = V3(delta.X, 0, delta.Z)
 	if flat.Magnitude < 0.01 then
-		return CFrame.new(camPos, camPos + Vector3.new(0, delta.Y >= 0 and 1 or -1, 0))
+		return CF(camPos, camPos + V3(0, delta.Y >= 0 and 1 or -1, 0))
 	end
-	return CFrame.new(camPos, camPos + flat.Unit) * CFrame.Angles(angle - PITCH_OFFSET, 0, 0)
+	return CF(camPos, camPos + flat.Unit) * Angles(angle - PITCH_OFFSET, 0, 0)
 end
 
 local function invokeHandler(request, ...)
-	if not unloaded and (request == "GetMousePosition" or request == "GetCameraCF") then
+	if not unloaded and isJaneDoe(LocalPlayer.Character) and (request == "GetMousePosition" or request == "GetCameraCF") then
 		local ok, res = pcall(answer, request)
 		if ok and res ~= nil then return res end
 	end
-	if origInvoke then return origInvoke(request, ...) end
+	if type(origInvoke) == "function" then
+		return origInvoke(request, ...)
+	end
 end
 
 local function restoreAutoRotate()
-	if not autoRotateLocked then return end
-	autoRotateLocked = false
+	if savedAutoRotate == nil then return end
 	local char = LocalPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if hum then hum.AutoRotate = true end
+	if hum then hum.AutoRotate = savedAutoRotate end
+	savedAutoRotate = nil
 end
 
 local function stopHatchet()
@@ -318,131 +263,249 @@ local function stopHatchet()
 end
 
 local function stepHatchet()
-	if unloaded or os.clock() > hatchetUntil then return stopHatchet() end
+	if unloaded or clock() > hatchetUntil then stopHatchet() return end
 	local myRoot, char = localContext()
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not (myRoot and hum and hum.Health > 0) then return stopHatchet() end
+	if not (myRoot and hum and hum.Health > 0) then stopHatchet() return end
 
+	local myPos = myRoot.Position
 	local bestRoot, bestDist = nil, HATCHET_RANGE
 	eachKiller(char, function(root)
-		local d = (root.Position - myRoot.Position).Magnitude
+		local d = (root.Position - myPos).Magnitude
 		if d < bestDist then bestRoot, bestDist = root, d end
 	end)
-	if not bestRoot then return restoreAutoRotate() end
+	if not bestRoot then restoreAutoRotate() return end
 
-	local aimPos = predictPos(bestRoot, math.clamp(bestDist / 45 + getPing() * 0.5, 0.04, 0.25), false)
-	if Vector3.new(aimPos.X - myRoot.Position.X, 0, aimPos.Z - myRoot.Position.Z).Magnitude > 0.05 then
-		autoRotateLocked = true
-		hum.AutoRotate = false
-		pcall(function() myRoot.AssemblyAngularVelocity = Vector3.zero end)
-		myRoot.CFrame = CFrame.lookAt(myRoot.Position, Vector3.new(aimPos.X, myRoot.Position.Y, aimPos.Z))
+	local aimPos = predictPos(bestRoot, clamp(bestDist / 45 + getPing() * 0.5, 0.04, 0.25), false)
+	local dx, dz = aimPos.X - myPos.X, aimPos.Z - myPos.Z
+	if dx * dx + dz * dz > 0.0025 then
+		if savedAutoRotate == nil then
+			savedAutoRotate = hum.AutoRotate
+			hum.AutoRotate = false
+		end
+		pcall(function() myRoot.AssemblyAngularVelocity = ZERO end)
+		myRoot.CFrame = lookAt(myPos, V3(aimPos.X, myPos.Y, aimPos.Z))
 	end
 end
 
-local function startHatchet(track)
-	hatchetUntil = os.clock() + HATCHET_DUR
+local function startHatchet(duration)
+	hatchetUntil = max(hatchetUntil, clock() + (duration or HATCHET_DUR))
 	if not hatchetBound then
 		hatchetBound = true
 		pcall(function() RunService:UnbindFromRenderStep(HATCHET_STEP) end)
 		RunService:BindToRenderStep(HATCHET_STEP, Enum.RenderPriority.Character.Value + 1, stepHatchet)
 	end
-	if track then
-		local c
-		c = track.Stopped:Connect(function()
-			if c then c:Disconnect() end
-			if hatchetBound then stopHatchet() end
-		end)
-	end
 	stepHatchet()
+end
+
+local function patchCrystal(cfg)
+	if type(cfg) ~= "table" then return end
+	cfg.MinChargeTime = CHARGE_TIME
+	cfg.MaxChargeTime = CHARGE_TIME
+	if cfg.ChannelTime ~= nil then cfg.ChannelTime = CHARGE_TIME end
+	if cfg.MaximumHoldTime ~= nil then cfg.MaximumHoldTime = MAX_HOLD end
+end
+
+local function collectHatchetAnims(tbl, parentKey, depth)
+	if type(tbl) ~= "table" or (depth or 0) > 5 then return end
+	for k, v in pairs(tbl) do
+		local kl = tostring(k):lower()
+		local isHatchetKey = parentKey
+			or kl:find("axe", 1, true)
+			or kl:find("hatchet", 1, true)
+			or kl:find("swing", 1, true)
+			or kl:find("cleave", 1, true)
+		if type(v) == "table" then
+			collectHatchetAnims(v, isHatchetKey, (depth or 0) + 1)
+		elseif isHatchetKey and (type(v) == "string" or type(v) == "number") then
+			local id = tostring(v):match("%d+")
+			if id and #id >= 7 then hatchetAnimIds[id] = true end
+		end
+	end
+end
+
+local function hookAbilities()
+	if not hookFn then return end
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	local surv = assets and assets:FindFirstChild("Survivors")
+	local jd = surv and surv:FindFirstChild("JaneDoe")
+	local behMod = jd and jd:FindFirstChild("Behavior")
+	if not (behMod and behMod:IsA("ModuleScript")) then return end
+
+	local ok, beh = pcall(require, behMod)
+	local abilities = ok and type(beh) == "table" and beh.Abilities
+	if type(abilities) ~= "table" then return end
+
+	local crystal = abilities.Crystal
+	if not crystalOrig and type(crystal) == "table" and type(crystal.Callback) == "function" then
+		local okH, orig = pcall(function()
+			return hookFn(crystal.Callback, function(self, ctx, ...)
+				if not unloaded and type(self) == "table" then
+					if type(self.Config) == "table" then patchCrystal(self.Config.Crystal) end
+					if type(self.State) == "table" then self.State.CrystalFullChargeTime = nil end
+				end
+				return crystalOrig(self, ctx, ...)
+			end)
+		end)
+		if okH and type(orig) == "function" then crystalAbility, crystalOrig = crystal, orig end
+	end
+
+	if not hatchetOrig then
+		for name, ab in pairs(abilities) do
+			local nl = tostring(name):lower()
+			if (nl:find("hatchet", 1, true) or nl:find("axe", 1, true))
+				and type(ab) == "table" and type(ab.Callback) == "function"
+			then
+				local okH, orig = pcall(function()
+					return hookFn(ab.Callback, function(self, ctx, ...)
+						if not unloaded and isJaneDoe(LocalPlayer.Character) then
+							startHatchet(HATCHET_DUR)
+						end
+						return hatchetOrig(self, ctx, ...)
+					end)
+				end)
+				if okH and type(orig) == "function" then
+					hatchetAbility, hatchetOrig = ab, orig
+					break
+				end
+			end
+		end
+	end
+end
+
+local function syncActors()
+	if not actorsMod then
+		local m = ReplicatedStorage:FindFirstChild("Modules")
+		local g = m and m:FindFirstChild("Gameplay")
+		local a = g and g:FindFirstChild("Actors")
+		if a and a:IsA("ModuleScript") then
+			local ok, mod = pcall(require, a)
+			if ok and type(mod) == "table" then actorsMod = mod end
+		end
+	end
+	local list = actorsMod and actorsMod.CurrentActors
+	if type(list) ~= "table" then return end
+	local char = LocalPlayer.Character
+	for _, act in pairs(list) do
+		if type(act) == "table" and (act.Player == LocalPlayer or (char and act.Rig == char)) then
+			if type(act.Config) == "table" then
+				patchCrystal(act.Config.Crystal)
+				collectHatchetAnims(act.Config)
+			end
+			if type(act.State) == "table" then act.State.CrystalFullChargeTime = nil end
+		end
+	end
+end
+
+local function syncStatic()
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	if not assets then return end
+	local function patchMod(mod)
+		if not (mod and mod:IsA("ModuleScript")) then return end
+		local ok, cfg = pcall(require, mod)
+		if ok and type(cfg) == "table" then
+			patchCrystal(cfg.Crystal)
+			collectHatchetAnims(cfg)
+		end
+	end
+	local surv = assets:FindFirstChild("Survivors")
+	local jd = surv and surv:FindFirstChild("JaneDoe")
+	if jd then patchMod(jd:FindFirstChild("Config")) end
+	local skins = assets:FindFirstChild("Skins")
+	local sSurv = skins and skins:FindFirstChild("Survivors")
+	local jdSkins = sSurv and sSurv:FindFirstChild("JaneDoe")
+	if jdSkins then
+		for _, skin in ipairs(jdSkins:GetChildren()) do
+			patchMod(skin:FindFirstChild("Config"))
+		end
+	end
 end
 
 local function bindChar(char)
 	if not char then return end
 	local hum = char:WaitForChild("Humanoid", 5)
 	local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5))
-
-	local speedMults = char:FindFirstChild("SpeedMultipliers") or char:WaitForChild("SpeedMultipliers", 5)
-	if speedMults then
-		table.insert(connections, speedMults.ChildAdded:Connect(function(child)
-			if unloaded or not isJaneDoe(char) then return end
-			if child.Name == "jdaw" then
-				startHatchet(nil)
-			elseif child.Name == "JDEndlagAxe" then
-				stopHatchet()
-			end
-		end))
-	end
-
 	if not anim then return end
+
 	table.insert(connections, anim.AnimationPlayed:Connect(function(track)
 		if unloaded or not isJaneDoe(char) then return end
 		local a = track and track.Animation
 		local id = a and tostring(a.AnimationId):match("%d+")
 		local name = ((a and a.Name) or (track and track.Name) or ""):lower()
-		local act = getLocalActor()
-		local axeId = getAnimIdFromActor(act, "Axe", DEFAULT_AXE_ID)
-		local chargeId = getAnimIdFromActor(act, "CrystalThrowCharge", DEFAULT_CHARGE_ID)
-
-		if id == chargeId or name:find("crystal", 1, true) or name:find("pitch", 1, true) then
-			chargeStartAt = os.clock()
-			return
-		end
-
-		if id == axeId or id == DEFAULT_AXE_ID or name:find("axe", 1, true) or name:find("hatchet", 1, true) then
-			startHatchet(track)
+		if (id and hatchetAnimIds[id]) or name:find("axe", 1, true) or name:find("hatchet", 1, true) then
+			startHatchet(HATCHET_DUR)
+			pcall(function()
+				local c
+				c = track.Stopped:Connect(function()
+					if c then c:Disconnect() end
+					if clock() < hatchetUntil then stopHatchet() end
+				end)
+			end)
 		end
 	end))
 end
 
 table.insert(connections, RunService.Heartbeat:Connect(function()
 	local myRoot, char = localContext()
-	if not myRoot then
-		if hatchetBound or autoRotateLocked then stopHatchet() end
-		return
-	end
-	if not hatchetBound and autoRotateLocked then restoreAutoRotate() end
-	updateChargeState(getLocalActor())
-	eachKiller(char, sampleTarget)
+	if myRoot then eachKiller(char, sampleTarget) end
 end))
 
 table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(char)
 	stopHatchet()
-	chargeStartAt, lastChargeRatio, wasEquipped = nil, nil, false
 	task.delay(0.5, function()
-		if not unloaded then bindChar(char) end
+		if unloaded then return end
+		task.spawn(function()
+			if not crystalOrig or not hatchetOrig then pcall(hookAbilities) end
+			pcall(syncActors)
+		end)
+		task.spawn(bindChar, char)
 	end)
 end))
 
 task.spawn(function()
 	if typeof(getcallbackvalue) ~= "function" then return end
 	local ok, found = pcall(function()
-		return ReplicatedStorage:WaitForChild("Modules", 10):WaitForChild("Network", 10):WaitForChild("Network", 10):WaitForChild("RemoteFunction", 10)
+		return ReplicatedStorage:WaitForChild("Modules", 10)
+			:WaitForChild("Network", 10)
+			:WaitForChild("Network", 10)
+			:WaitForChild("RemoteFunction", 10)
 	end)
 	if not ok or not found or unloaded then return end
 	remote = found
-	local okCb, cur = pcall(getcallbackvalue, remote, "OnClientInvoke")
-	if okCb then origInvoke, remote.OnClientInvoke = cur, invokeHandler end
-end)
 
-task.spawn(function()
-	local assets = ReplicatedStorage:FindFirstChild("Assets")
-	local surv = assets and assets:FindFirstChild("Survivors")
-	local cfgMod = surv and surv:FindFirstChild("JaneDoe") and surv.JaneDoe:FindFirstChild("Config")
-	if cfgMod and cfgMod:IsA("ModuleScript") then
-		local ok, cfg = pcall(require, cfgMod)
-		if ok and type(cfg) == "table" then readCrystalConfig(cfg.Crystal) end
+	local deadline = clock() + 15
+	while not unloaded and clock() < deadline do
+		local okCb, cur = pcall(getcallbackvalue, remote, "OnClientInvoke")
+		if okCb and type(cur) == "function" and cur ~= invokeHandler then
+			origInvoke = cur
+			remote.OnClientInvoke = invokeHandler
+			break
+		end
+		task.wait(0.2)
 	end
 end)
 
+task.spawn(function()
+	pcall(hookAbilities)
+	pcall(syncActors)
+	pcall(syncStatic)
+end)
 if LocalPlayer.Character then task.spawn(bindChar, LocalPlayer.Character) end
 
 env.__JD_UNLOAD = function()
 	if unloaded then return end
 	unloaded = true
-	chargeStartAt, lastChargeRatio, wasEquipped = nil, nil, false
 	stopHatchet()
 	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
 	table.clear(connections)
-	if remote and origInvoke then pcall(function() remote.OnClientInvoke = origInvoke end) end
+	if remote and type(origInvoke) == "function" then
+		pcall(function() remote.OnClientInvoke = origInvoke end)
+	end
+	if hookFn and crystalAbility and crystalOrig then
+		pcall(function() hookFn(crystalAbility.Callback, crystalOrig) end)
+	end
+	if hookFn and hatchetAbility and hatchetOrig then
+		pcall(function() hookFn(hatchetAbility.Callback, hatchetOrig) end)
+	end
 	env.__JD_UNLOAD = nil
 end
